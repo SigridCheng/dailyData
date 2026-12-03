@@ -1,38 +1,86 @@
-import os
-import requests
-import datetime
-from dotenv import load_dotenv
-import time
 
-# 加载环境变量
+import os
+import time
+import requests
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from dotenv import load_dotenv
+
+
+# ==========================================
+# 1. 环境变量
+# ==========================================
+
 load_dotenv()
 
-# 获取环境变量
-NOTION_TOKEN = os.getenv("NOTION_TOKEN")  # 从环境变量中加载Token
-DATABASE_ID = os.getenv("DATABASE_ID")  # 从环境变量中加载Database ID
+NOTION_TOKEN = os.getenv("NOTION_TOKEN")
+DATABASE_ID = os.getenv("DATABASE_ID")
 
-# Notion API基础URL
-NOTION_API_URL = "https://api.notion.com/v1/pages"
+NOTION_API_URL = "https://api.notion.com/v1"
 
-# 设置头部信息
+CHINA_TZ = ZoneInfo("Asia/Shanghai")
+
 headers = {
     "Authorization": f"Bearer {NOTION_TOKEN}",
     "Content-Type": "application/json",
-    "Notion-Version": "2022-06-28"  # 使用合适的Notion API版本
+    "Notion-Version": "2022-06-28"
 }
 
-# UTC+8 偏移量
+# 请求超时时间
+REQUEST_TIMEOUT = 30
+
+
+# ==========================================
+# 2. 获取中国时间
+# ==========================================
+
+def get_china_now():
+    """获取当前中国时间 UTC+8"""
+    return datetime.now(CHINA_TZ)
+
+
 def get_china_date():
-    """获取 UTC+8 中国时区的当前日期"""
-    utc_now = datetime.datetime.utcnow()
-    china_now = utc_now + datetime.timedelta(hours=8)
-    return china_now.strftime("%Y-%m-%d")
+    """获取当前中国日期"""
+    return get_china_now().strftime("%Y-%m-%d")
 
-today_date = get_china_date()
 
-# 查询数据库，看看是否已经存在今天的页面
-def check_existing_page():
-    url = f"https://api.notion.com/v1/databases/{DATABASE_ID}/query"
+# ==========================================
+# 3. 检查环境及打印日志
+# ==========================================
+
+def validate_config():
+    if not NOTION_TOKEN:
+        raise ValueError("Missing NOTION_TOKEN environment variable")
+
+    if not DATABASE_ID:
+        raise ValueError("Missing DATABASE_ID environment variable")
+
+
+def print_time_info():
+    china_now = get_china_now()
+    utc_now = datetime.now(ZoneInfo("UTC"))
+
+    print("=" * 50)
+    print("Notion Data Sync")
+    print(f"UTC time:   {utc_now.isoformat()}")
+    print(f"China time: {china_now.isoformat()}")
+    print(f"Target date: {china_now.strftime('%Y-%m-%d')}")
+    print("=" * 50)
+
+
+# ==========================================
+# 4. 查询数据库
+# ==========================================
+
+def check_existing_page(today_date):
+    """
+    查询 Notion 数据库，
+    检查当天是否已经存在页面。
+    """
+
+    url = f"{NOTION_API_URL}/databases/{DATABASE_ID}/query"
+
     query_payload = {
         "filter": {
             "property": "Date",
@@ -42,23 +90,39 @@ def check_existing_page():
         }
     }
 
-    response = requests.post(url, json=query_payload, headers=headers)
-    if response.status_code == 200:
+    try:
+        response = requests.post(
+            url,
+            json=query_payload,
+            headers=headers,
+            timeout=REQUEST_TIMEOUT
+        )
+
+        response.raise_for_status()
+
         data = response.json()
         results = data.get("results", [])
-        if len(results) > 0:
+
+        if results:
             print(f"Page for {today_date} already exists.")
-            return True  # 页面已存在
-        else:
-            print(f"No page found for {today_date}.")
-            return False  # 页面不存在
-    else:
-        print(f"Failed to query database: {response.status_code}, {response.text}")
+            return True
+
+        print(f"No page found for {today_date}.")
         return False
 
-# 创建新页面
-def create_page():
-    url = NOTION_API_URL
+    except requests.RequestException as e:
+        print(f"Database query failed: {e}")
+        raise
+
+
+# ==========================================
+# 5. 创建 Notion 页面
+# ==========================================
+
+def create_page(today_date):
+
+    url = f"{NOTION_API_URL}/pages"
+
     data = {
         "parent": {
             "database_id": DATABASE_ID
@@ -81,32 +145,80 @@ def create_page():
         }
     }
 
-    response = requests.post(url, json=data, headers=headers)
+    response = requests.post(
+        url,
+        json=data,
+        headers=headers,
+        timeout=REQUEST_TIMEOUT
+    )
+
     return response
 
-# 带有重试机制的创建页面方法
-def create_page_with_retry(retries=3, delay=2):
-    attempt = 0
-    while attempt < retries:
-        response = create_page()
-        if response.status_code == 200:
-            print(f"Page created successfully for {today_date}.")
-            return
-        else:
-            print(f"Attempt {attempt + 1} failed: {response.text}")
-            attempt += 1
-            if attempt < retries:
-                print(f"Retrying in {delay} seconds...")
-                time.sleep(delay)  # 等待一段时间后重试
-            else:
-                print("Max retry attempts reached. Failed to create page.")
 
-# 主逻辑
+# ==========================================
+# 6. 创建页面及重试
+# ==========================================
+
+def create_page_with_retry(today_date, retries=3, delay=3):
+
+    for attempt in range(1, retries + 1):
+
+        try:
+            response = create_page(today_date)
+
+            if response.status_code in (200, 201):
+                print(f"Page created successfully for {today_date}.")
+                print(f"Notion page ID: {response.json().get('id')}")
+                return True
+
+            print(
+                f"Attempt {attempt} failed: "
+                f"{response.status_code} - {response.text}"
+            )
+
+        except requests.RequestException as e:
+            print(f"Attempt {attempt} request error: {e}")
+
+        if attempt < retries:
+            print(f"Retrying in {delay} seconds...")
+            time.sleep(delay)
+
+    print("Max retry attempts reached. Failed to create page.")
+    return False
+
+
+# ==========================================
+# 7. 主逻辑
+# ==========================================
+
 def main():
-    if not check_existing_page():
-        create_page_with_retry()  # 创建页面时带有重试机制
-    else:
-        print("Page for today already exists.")
+
+    validate_config()
+
+    print_time_info()
+
+    # 固定本次运行的目标日期
+    today_date = get_china_date()
+
+    # 检查当天页面是否已经存在
+    if check_existing_page(today_date):
+        print(f"Page for {today_date} already exists. Skipping.")
+        return
+
+    # 不存在则创建
+    success = create_page_with_retry(today_date)
+
+    if not success:
+        raise RuntimeError(
+            f"Failed to create Notion page for {today_date}"
+        )
+
+    print("Notion synchronization completed.")
+
+
+# ==========================================
+# 8. 程序入口
+# ==========================================
 
 if __name__ == "__main__":
     main()
